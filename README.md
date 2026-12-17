@@ -18,7 +18,8 @@ one copy of the pipeline.
   `coa serve` for the current folder and opens the UI in an editor tab.
   Closing the tab stops the server.
 - **Warehouse profiles.** List, create, edit and delete the connection
-  profiles in `~/.coa/config` (Snowflake, Databricks, BigQuery) in a form, and
+  profiles in `~/.coa/config` (Snowflake, Databricks, BigQuery, and TDBC
+  drivers such as ClickHouse and Microsoft Fabric) in a form, and
   pick which one this repo uses.
 - **Snowflake OAuth sign-in** from the profile form.
 - **Dark mode that follows VS Code** or the system, or a fixed light or dark
@@ -137,7 +138,37 @@ Safety rules the code follows:
 
 Platform fields come from `coa describe config` (CLI 7.44): Snowflake
 (Basic / KeyPair / OAuth), Databricks (Token / OAuth M2M), BigQuery (service
-account).
+account / application default credentials). Application default credentials
+store nothing secret: leave the credentials file empty to let Google's ADC
+chain find one (`gcloud auth application-default login`). They work for local
+commands only; cloud plan / deploy still need a service account.
+
+### TDBC (ClickHouse, Fabric)
+
+TDBC is the generic driver layer behind `coa profile create`'s `--platform*`
+options. Pick **TDBC** as the platform, then the driver:
+
+- **ClickHouse** (`platformKind=tdbc-clickhouse`): username and password over
+  the HTTP interface. The host is a URL (`https://…clickhouse.cloud`,
+  `http://localhost:8123`) or a bare host name, which connects over HTTPS. An
+  empty port means 8443 for HTTPS and 8123 for http. *Catalog* is the database,
+  and the schema field is hidden because ClickHouse has no schema level.
+- **Microsoft Fabric** (`platformKind=tdbc-fabric`): service principal (client
+  ID, secret and an optional tenant ID). The warehouse goes in the catalog
+  field.
+
+The form only offers the auth methods the chosen driver supports (CLI 7.56).
+The workspace's `data.yml` has to declare the same `platformKind`.
+
+```ini
+[ch_local]
+platformKind=tdbc-clickhouse
+platformAuthType=user-password
+platformHost=http://localhost:8123
+platformCatalog=default
+platformUsername=default
+platformPassword=…
+```
 
 ### Snowflake OAuth
 
@@ -185,11 +216,11 @@ This is how Coalesce Desktop does it. Desktop tells the UI it is the host
 (`window.coalesceDesktop`), so the UI stops using the saved user setting and
 follows the `prefers-color-scheme` media query, which Desktop sets from its
 View › Theme menu. The UI runs in a frame on its own `localhost` origin, which
-the webview cannot reach. So unless the setting is `coalesce`, the extension
-puts a small proxy in front of `coa serve`: the proxy takes the port, `coa
-serve` runs on the next free one behind it, and every page load gets a script
-that sets the same flag and answers the media query with the scheme the
-extension picks. The proxy keeps the port you configured because
+the webview cannot reach. So the extension puts a small proxy in front of `coa
+serve`: the proxy takes the port, `coa serve` runs on the next free one behind
+it, and unless the setting is `coalesce`, every page load gets a script that
+sets the same flag and answers the media query with the scheme the extension
+picks. The proxy keeps the port you configured because
 `localStorage` is per origin, port included; a different port would lose
 everything the UI remembers.
 
@@ -201,6 +232,18 @@ VS Code's window reports, which is the operating system unless
 Desktop theme support (the one in Coalesce Desktop does); an older UI ignores
 the script. Switching to or from `coalesce` needs a restart of the local UI,
 which the extension offers.
+
+## Copy and paste on macOS
+
+On macOS, Cmd+C, Cmd+V, Cmd+X, Cmd+A, Cmd+Z and Cmd+Shift+Z belong to the app
+menu. While a webview has focus, VS Code turns those menu shortcuts off and
+replays them as editing commands on the webview's own page, which never reach
+the UI in its frame. So the proxy also adds a script that runs these
+shortcuts inside the UI. It acts only when the page is framed by desktop
+VS Code, so the same URL in a browser keeps the browser's own handling. It
+also skips any shortcut the UI already handles itself, such as undo in the SQL
+editor. Windows and Linux already handle these keys inside the page, so the
+script does nothing there.
 
 ## Which `coa` gets run
 
@@ -305,11 +348,10 @@ install. To report a vulnerability, see [SECURITY.md](SECURITY.md).
   On Windows it also runs `taskkill` to stop the server.
 - **Network.** The extension has no runtime dependencies. It briefly binds
   candidate ports on `127.0.0.1` and `::1` to find a free one, then closes
-  them. `coa serve` listens on that port, or, unless `coalesceServe.theme` is
-  `coalesce`, the extension's [theme proxy](#theme) does, on `127.0.0.1` only,
-  and forwards everything to `coa serve` on the next free port. The proxy only
-  connects to `coa serve`, and changes nothing but page loads, which get one
-  inline script. The tab loads the `http://localhost:<port>` URL, which carries
+  them. The extension's [proxy](#theme) listens on that port, on `127.0.0.1`
+  only, and forwards everything to `coa serve` on the next free port. The
+  proxy only connects to `coa serve`, and changes nothing but page loads, which
+  get the theme and [copy/paste](#copy-and-paste-on-macos) inline scripts. The tab loads the `http://localhost:<port>` URL, which carries
   a per-run auth nonce. Traffic to Coalesce and to your warehouse comes from
   `coa`, not the extension.
 - **Files written.** `~/.coa/config`, mode `0600`, written atomically, with the
