@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+- TDBC connection profiles. The profile form has a new **TDBC** platform for
+  `coa`'s `platform*` drivers: **ClickHouse** (username / password) and
+  **Microsoft Fabric** (service principal). The driver you pick sets
+  `platformKind` (`tdbc-clickhouse`, `tdbc-fabric`), narrows the auth choices,
+  and relabels the host, port, catalog and schema fields with ClickHouse-
+  or Fabric-specific hints. The profiles list shows these as e.g.
+  "ClickHouse (TDBC)".
+- Copy and paste work in the local UI tab on macOS: Cmd+C / V / X / A / Z and
+  Cmd+Shift+Z used to do nothing inside it. The local proxy now runs, and adds
+  its scripts, even when the theme is left to Coalesce.
+- No more "Channel has been closed" error when VS Code shuts down while the
+  local UI is running.
+- BigQuery profiles can use **application default credentials**
+  (`bigQueryAuthType=ApplicationDefault`), with an optional credentials file.
+
 ## 0.4.0
 
 - Dark mode: the local Coalesce UI now follows the VS Code colour theme, and
