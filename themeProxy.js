@@ -120,6 +120,70 @@ function hostTheme(initial, messageType, platform) {
   });
 }
 
+/**
+ * Runs in the page. Makes the macOS editing shortcuts work inside the VS Code
+ * tab. Serialised with `toString()`, so it must not refer to anything outside
+ * itself.
+ *
+ * On macOS, Cmd+C, Cmd+V and the rest are the app menu's key equivalents, and
+ * Chromium leaves them to the menu. While a webview has focus VS Code switches
+ * those off and replays the shortcut as `document.execCommand(...)` on the
+ * webview's own document instead. Here that is the wrapper page, so the command
+ * never reaches the UI in its cross-origin iframe, and the keystroke ends up
+ * doing nothing. This runs the same commands in the UI itself.
+ *
+ * It only acts when the page is framed by a desktop VS Code webview
+ * (`vscode-webview:` origin). In a normal browser tab, or VS Code for the Web,
+ * the browser's own menu still handles these keys, and acting as well would
+ * paste twice. It also stays out of the way of anything that already handled
+ * the key, such as the SQL editor's own undo.
+ *
+ * @param {string} platform `process.platform` of the extension host
+ */
+function hostEditKeys(platform) {
+  if (platform !== 'darwin') return; // Windows and Linux edit in the renderer and already work
+  var ancestors = location.ancestorOrigins;
+  var inWebview = false;
+  for (var i = 0; ancestors && i < ancestors.length; i++) {
+    if (ancestors[i].indexOf('vscode-webview:') === 0) inWebview = true;
+  }
+  if (!inWebview) return;
+
+  var commands = { c: 'copy', x: 'cut', v: 'paste', a: 'selectAll', z: 'undo' };
+
+  function paste() {
+    // Electron may refuse a scripted paste; read the clipboard and type it in instead.
+    if (document.execCommand('paste')) return;
+    if (!navigator.clipboard || !navigator.clipboard.readText) return;
+    navigator.clipboard.readText().then(
+      function (text) {
+        if (text) document.execCommand('insertText', false, text);
+      },
+      function () {
+        /* no clipboard access */
+      },
+    );
+  }
+
+  addEventListener('keydown', function (e) {
+    if (e.defaultPrevented || !e.metaKey || e.ctrlKey || e.altKey) return;
+    var key = String(e.key).toLowerCase();
+    var command = key === 'z' && e.shiftKey ? 'redo' : e.shiftKey ? undefined : commands[key];
+    if (!command) return;
+    e.preventDefault();
+    if (command === 'paste') paste();
+    else document.execCommand(command);
+  });
+}
+
+/** The editing-shortcut script added to each HTML page. */
+function editKeysScript(platform = process.platform) {
+  return `<script>(${hostEditKeys.toString()})(${JSON.stringify(platform)})</script>`.replace(
+    /<\/(?!script>$)/gi,
+    '<\\/',
+  );
+}
+
 /** The script added to each HTML page. */
 function themeScript(theme, platform = process.platform) {
   const args = [theme, MESSAGE_TYPE, platform].map((arg) => JSON.stringify(arg)).join(',');
@@ -127,9 +191,12 @@ function themeScript(theme, platform = process.platform) {
   return `<script>(${hostTheme.toString()})(${args})</script>`.replace(/<\/(?!script>$)/gi, '<\\/');
 }
 
-/** Add the theme script right after `<head>`, ahead of the UI's own inline script. */
-function injectThemeScript(html, theme) {
-  const script = themeScript(theme);
+/**
+ * Add the scripts right after `<head>`, ahead of the UI's own inline script.
+ * @param {'light'|'dark'|'system'|null} theme null leaves the scheme to the UI and adds only the shortcut script
+ */
+function injectThemeScript(html, theme, platform = process.platform) {
+  const script = (theme ? themeScript(theme, platform) : '') + editKeysScript(platform);
   const head = /<head(\s[^>]*)?>/i.exec(html);
   if (!head) return script + html;
   const at = head.index + head[0].length;
@@ -140,10 +207,12 @@ const isHtml = (headers) => /^text\/html\b/i.test(headers['content-type'] || '')
 
 /**
  * Proxy `127.0.0.1:<port>` to `coa serve` on `127.0.0.1:<target>`, adding the
- * theme script to page loads. WebSocket upgrades are piped through as is.
+ * theme and shortcut scripts to page loads. WebSocket upgrades are piped
+ * through as is.
  *
- * @param {{ port: number, target: number, getTheme: () => 'light' | 'dark' | 'system' }} options
+ * @param {{ port: number, target: number, getTheme: () => 'light' | 'dark' | 'system' | null }} options
  *   `getTheme` is asked on every page load, so a reload picks up a new choice.
+ *   null leaves the colour scheme to the UI.
  * @returns {Promise<{ port: number, close: () => void }>}
  */
 function startThemeProxy({ port, target, getTheme }) {
@@ -225,4 +294,13 @@ function startThemeProxy({ port, target, getTheme }) {
   });
 }
 
-module.exports = { MESSAGE_TYPE, THEMES, hostTheme, themeScript, injectThemeScript, startThemeProxy };
+module.exports = {
+  MESSAGE_TYPE,
+  THEMES,
+  hostTheme,
+  hostEditKeys,
+  themeScript,
+  editKeysScript,
+  injectThemeScript,
+  startThemeProxy,
+};

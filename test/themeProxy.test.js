@@ -10,7 +10,9 @@
 const assert = require('assert');
 const http = require('http');
 const net = require('net');
-const { MESSAGE_TYPE, hostTheme, themeScript, injectThemeScript, startThemeProxy } = require('../themeProxy');
+const {
+  MESSAGE_TYPE, hostTheme, hostEditKeys, themeScript, editKeysScript, injectThemeScript, startThemeProxy,
+} = require('../themeProxy');
 
 const INDEX =
   '<!doctype html>\n<html lang="en">\n  <head>\n    <base href="/" />\n' +
@@ -104,6 +106,59 @@ assert.ok(
 );
 assert.ok(!injectThemeScript('<header>', 'dark').startsWith('<header><script>'), '<header> is not <head>');
 
+assert.ok(injected.includes(editKeysScript()), 'the shortcut script is always added');
+const unthemed = injectThemeScript(INDEX, null);
+assert.ok(!unthemed.includes('coalesceDesktop') && unthemed.includes(editKeysScript()), 'null theme: shortcuts only');
+
+// ------------------------------------------------------- editing shortcuts
+
+/** Run hostEditKeys in a fake page and return what a keystroke did. */
+function editKeys({ platform = 'darwin', ancestors = ['vscode-webview://abc'], pasteWorks = true, clip = 'clip' } = {}) {
+  const calls = [];
+  let handler = null;
+  const sandbox = {
+    location: { ancestorOrigins: ancestors },
+    document: {
+      execCommand: (cmd, _ui, value) => {
+        calls.push(value === undefined ? cmd : `${cmd}:${value}`);
+        return cmd !== 'paste' || pasteWorks;
+      },
+    },
+    navigator: { clipboard: { readText: () => Promise.resolve(clip) } },
+    addEventListener: (type, fn) => {
+      if (type === 'keydown') handler = fn;
+    },
+  };
+  new Function('location', 'document', 'navigator', 'addEventListener', `(${hostEditKeys})(${JSON.stringify(platform)})`)(
+    sandbox.location, sandbox.document, sandbox.navigator, sandbox.addEventListener,
+  );
+  const press = (key, mods = {}) => {
+    const e = { key, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, defaultPrevented: false, ...mods };
+    e.preventDefault = () => (e.prevented = true);
+    if (handler) handler(e);
+    return e;
+  };
+  return { calls, press, listening: !!handler };
+}
+
+{
+  const keys = editKeys();
+  assert.ok(keys.press('c').prevented);
+  keys.press('x');
+  keys.press('a');
+  keys.press('z');
+  keys.press('z', { shiftKey: true });
+  keys.press('v');
+  assert.deepStrictEqual(keys.calls, ['copy', 'cut', 'selectAll', 'undo', 'redo', 'paste']);
+  assert.ok(!keys.press('c', { defaultPrevented: true }).prevented, 'leaves keys the UI already handled');
+  assert.ok(!keys.press('c', { metaKey: false, ctrlKey: true }).prevented, 'Ctrl+C is not Cmd+C on a Mac');
+  assert.ok(!keys.press('p').prevented, 'other shortcuts pass through');
+  assert.strictEqual(keys.calls.length, 6);
+}
+assert.strictEqual(editKeys({ ancestors: ['https://example.com'] }).listening, false, 'not framed by VS Code: hands off');
+assert.strictEqual(editKeys({ ancestors: [] }).listening, false, 'a top-level browser tab: hands off');
+assert.strictEqual(editKeys({ platform: 'win32' }).listening, false, 'Windows edits in the renderer already');
+
 // --------------------------------------------------------------- the proxy
 
 function request(port, path, headers = {}, method = 'GET') {
@@ -122,7 +177,15 @@ function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
+async function pasteFallback() {
+  const keys = editKeys({ pasteWorks: false, clip: 'select 1' });
+  keys.press('v');
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(keys.calls, ['paste', 'insertText:select 1'], 'a refused paste types the clipboard in');
+}
+
 async function main() {
+  await pasteFallback();
   const seen = [];
   const upstream = http.createServer((req, res) => {
     seen.push(req.headers);

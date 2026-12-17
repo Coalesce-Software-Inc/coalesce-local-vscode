@@ -10,9 +10,9 @@ const workspaceyml = require('./workspaceyml');
 const profiles = require('./profileCommands');
 
 /**
- * `proxy` is set when the extension picks the UI's colour scheme; `port` and
- * `url` are then the proxy's, which is what the tab loads.
- * @type {{ proc: import('child_process').ChildProcess, panel: vscode.WebviewPanel, url: string, port: number, proxy: { close: () => void } | null } | null}
+ * `port` and `url` are the proxy's, which is what the tab loads. `themed` says
+ * whether the page was served with the colour-scheme script.
+ * @type {{ proc: import('child_process').ChildProcess, panel: vscode.WebviewPanel, url: string, port: number, proxy: { close: () => void } | null, themed: boolean } | null}
  */
 let session = null;
 /** @type {vscode.OutputChannel} */
@@ -65,15 +65,15 @@ function uiTheme() {
 /** Tell the open UI the scheme; it repaints in place, as in Coalesce Desktop. */
 function pushTheme() {
   const theme = uiTheme();
-  if (!session?.proxy || !theme) return;
+  if (!session?.themed || !theme) return;
   session.panel.webview.postMessage({ type: MESSAGE_TYPE, theme });
 }
 
 function onThemeSettingChanged() {
   pushTheme();
-  // Leaving the scheme to Coalesce means no proxy, and the other way round, so
-  // switching between the two only takes effect on a fresh server.
-  if (session && !session.proxy !== (uiTheme() === null)) {
+  // Leaving the scheme to Coalesce means no colour-scheme script in the page,
+  // and the other way round, so switching between the two needs a fresh page.
+  if (session && session.themed !== (uiTheme() !== null)) {
     vscode.window
       .showInformationMessage('Restart the local Coalesce UI to apply the new theme setting.', 'Restart')
       .then((choice) => choice && vscode.commands.executeCommand('coalesceServe.restart'));
@@ -100,7 +100,7 @@ function panelHtml(src) {
   <body>
     <iframe src="${escaped}" allow="clipboard-read; clipboard-write; downloads"></iframe>
     <script>
-      // The framed UI is on another origin; the script the theme proxy adds to it listens for this.
+      // The framed UI is on another origin; the script the proxy adds to it listens for this.
       const frame = document.querySelector('iframe');
       window.addEventListener('message', (event) => {
         if (event.data && event.data.type === ${JSON.stringify(MESSAGE_TYPE)}) frame.contentWindow.postMessage(event.data, '*');
@@ -202,6 +202,7 @@ async function open(context) {
 
   let cancelled = false;
   let proxy = null;
+  let themed = false;
   try {
     const started = await vscode.window.withProgress(
       {
@@ -214,21 +215,33 @@ async function open(context) {
         if (port !== preferred) progress.report({ message: `port ${preferred} is taken, using ${port}` });
 
         log.appendLine('');
-        // To pick the colour scheme, the proxy takes the port the user expects
-        // and `coa serve` moves to the next free one behind it.
-        let servePort = port;
-        if (uiTheme()) {
-          servePort = await findFreePort(port + 1);
-          proxy = await startThemeProxy({ port, target: servePort, getTheme: () => uiTheme() || 'system' });
-          log.appendLine(`[coalesce-serve] theme proxy on ${port} → coa serve on ${servePort}`);
-        }
+        // The proxy adds the colour-scheme and editing-shortcut scripts to the
+        // page. It takes the port the user expects and `coa serve` moves to the
+        // next free one behind it. `getTheme` is read per page load: themed is
+        // fixed for the session, so a mid-session switch waits for a restart.
+        const servePort = await findFreePort(port + 1);
+        themed = uiTheme() !== null;
+        proxy = await startThemeProxy({
+          port,
+          target: servePort,
+          getTheme: () => (themed ? uiTheme() || 'system' : null),
+        });
+        log.appendLine(`[coalesce-serve] proxy on ${port} → coa serve on ${servePort}`);
 
         let child;
         const { proc, ready } = startServe({
           coa,
           dir,
           port: servePort,
-          onOutput: (text) => log.append(text),
+          onOutput: (text) => {
+            // `coa serve` can still be writing while the extension host shuts
+            // down, when the channel throws "Channel has been closed".
+            try {
+              log.append(text);
+            } catch {
+              /* nowhere left to log to */
+            }
+          },
           onExit: (code, signal) => onServerExit(child, code, signal),
         });
         child = proc;
@@ -250,7 +263,7 @@ async function open(context) {
       port = proxy.port;
     }
     const panel = await createPanel(context, url, port);
-    session = { proc: started.proc, panel, url, port, proxy };
+    session = { proc: started.proc, panel, url, port, proxy, themed };
     setRunning(true);
 
     panel.onDidDispose(() => {
