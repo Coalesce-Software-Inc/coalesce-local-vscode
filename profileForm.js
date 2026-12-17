@@ -1,5 +1,7 @@
 const vscode = require('vscode');
-const { CLOUD_FIELDS, PLATFORMS, PLATFORM_NAMES, SECRET_KEYS, platformKindOf, authTypeOf } = require('./platforms');
+const {
+  CLOUD_FIELDS, PLATFORMS, PLATFORM_NAMES, SECRET_KEYS, TDBC_KINDS, platformKindOf, authTypeOf, tdbcKindOf,
+} = require('./platforms');
 
 /**
  * Open the add/edit profile form.
@@ -25,8 +27,13 @@ const { CLOUD_FIELDS, PLATFORMS, PLATFORM_NAMES, SECRET_KEYS, platformKindOf, au
  *           onLogout?: (ui: FormUi) => Promise<string|void> }} handlers
  *        Each returns a string to report an error back into the form.
  *
- * @typedef {{name: string, platformKind: string, authType: string,
+ * TDBC profiles pick a driver (tdbc-clickhouse, tdbc-fabric) as well: that
+ * kind is what lands in `platformKind`, and it narrows the auth types and
+ * relabels the shared `platform*` fields.
+ *
+ * @typedef {{name: string, platformKind: string, authType: string, tdbcKind?: string,
  *            fields: Record<string,string>, active: boolean}} FormResult
+ *   `platformKind` is the form's platform (Snowflake … TDBC), not the stored value.
  * @typedef {{ auth: (state: {signedIn: boolean, busy?: boolean, note?: string}) => void,
  *             saved: (name: string) => void }} FormUi
  */
@@ -35,6 +42,11 @@ function showProfileForm(context, options, handlers) {
   const isNew = !options.name;
   const entries = options.entries || {};
   const platformKind = platformKindOf(entries);
+  const tdbcKind = tdbcKindOf(entries);
+  // Keep a tdbc-* kind this build does not know about selectable as itself.
+  const tdbcKinds = TDBC_KINDS[tdbcKind]
+    ? TDBC_KINDS
+    : { ...TDBC_KINDS, [tdbcKind]: { label: tdbcKind, auths: Object.keys(PLATFORMS.TDBC.auths), hints: {} } };
 
   const panel = vscode.window.createWebviewPanel(
     'coalesceServe.profileForm',
@@ -59,6 +71,8 @@ function showProfileForm(context, options, handlers) {
     name: options.name || '',
     platformKind,
     authType: authTypeOf(entries, platformKind),
+    tdbcKind,
+    tdbcKinds,
     values,
     secretsPresent,
     existingNames: options.existingNames,
@@ -144,6 +158,7 @@ function html(webview, model) {
   label { display: block; margin-bottom: 4px; }
   .req { color: var(--vscode-errorForeground); }
   .help { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 3px; }
+  .help.note { margin: 4px 0 0; }
   input, select {
     width: 100%; box-sizing: border-box; padding: 5px 8px; border-radius: 2px;
     font-family: inherit; font-size: inherit;
@@ -202,6 +217,11 @@ function html(webview, model) {
       <label for="platform">Platform</label>
       <select id="platform"></select>
     </div>
+    <div class="field" id="tdbc-field">
+      <label for="tdbc">TDBC driver</label>
+      <select id="tdbc"></select>
+      <div class="help" id="tdbc-help"></div>
+    </div>
     <div class="field" id="auth-field">
       <label for="auth">Authentication</label>
       <select id="auth"></select>
@@ -238,7 +258,9 @@ function html(webview, model) {
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const model = ${JSON.stringify(model).replace(/</g, '\\u003c')};
-const state = { values: { ...model.values }, secrets: {}, platform: model.platformKind, auth: model.authType };
+const state = {
+  values: { ...model.values }, secrets: {}, platform: model.platformKind, auth: model.authType, tdbc: model.tdbcKind,
+};
 
 const el = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -264,8 +286,21 @@ el('platform').innerHTML = model.platformNames
   .map((p) => '<option value="' + p + '">' + esc(model.platforms[p].label) + '</option>').join('');
 el('platform').value = state.platform;
 
+el('tdbc').innerHTML = Object.keys(model.tdbcKinds)
+  .map((k) => '<option value="' + esc(k) + '">' + esc(model.tdbcKinds[k].label) + '</option>').join('');
+el('tdbc').value = state.tdbc;
+
+const isTdbc = () => state.platform === 'TDBC';
+const tdbcKind = () => model.tdbcKinds[state.tdbc];
+
+function renderTdbc() {
+  el('tdbc-field').style.display = isTdbc() ? '' : 'none';
+  el('tdbc-help').textContent = (isTdbc() && tdbcKind().help) || '';
+}
+
 function renderAuth() {
-  const auths = Object.keys(model.platforms[state.platform].auths);
+  const all = Object.keys(model.platforms[state.platform].auths);
+  const auths = isTdbc() ? all.filter((a) => tdbcKind().auths.includes(a)) : all;
   if (!auths.includes(state.auth)) state.auth = auths[0];
   el('auth').innerHTML = auths
     .map((a) => '<option value="' + a + '">' + esc(model.platforms[state.platform].auths[a].label) + '</option>').join('');
@@ -273,7 +308,14 @@ function renderAuth() {
   el('auth-field').style.display = auths.length > 1 ? '' : 'none';
 }
 
-const activeFields = () => model.platforms[state.platform].auths[state.auth].fields.concat(model.cloudFields);
+/** Mirrors fieldsFor() in platforms.js: the TDBC driver relabels or hides the shared fields. */
+function platformFields() {
+  const fields = model.platforms[state.platform].auths[state.auth].fields;
+  const hints = (isTdbc() && tdbcKind().hints) || {};
+  return fields.map((f) => (hints[f.key] ? Object.assign({}, f, hints[f.key]) : f)).filter((f) => !f.hidden);
+}
+
+const activeFields = () => platformFields().concat(model.cloudFields);
 
 function fieldHtml(f) {
   const id = 'f_' + f.key;
@@ -294,8 +336,10 @@ function fieldHtml(f) {
 
 function renderFields() {
   const platform = model.platforms[state.platform];
-  el('platform-legend').textContent = platform.label + ' connection';
-  el('platform-fields').innerHTML = platform.auths[state.auth].fields.map(fieldHtml).join('');
+  const note = platform.auths[state.auth].note;
+  el('platform-legend').textContent = (isTdbc() ? tdbcKind().label : platform.label) + ' connection';
+  el('platform-fields').innerHTML = (note ? '<div class="help note">' + esc(note) + '</div>' : '')
+    + platformFields().map(fieldHtml).join('');
   el('cloud-fields').innerHTML = model.cloudFields.map(fieldHtml).join('');
 
   for (const input of document.querySelectorAll('#platform-fields input, #cloud-fields input')) {
@@ -362,6 +406,13 @@ el('signin-button').addEventListener('click', () => {
 
 el('platform').addEventListener('change', () => {
   state.platform = el('platform').value;
+  renderTdbc();
+  renderAuth();
+  renderFields();
+});
+el('tdbc').addEventListener('change', () => {
+  state.tdbc = el('tdbc').value;
+  renderTdbc();
   renderAuth();
   renderFields();
 });
@@ -405,9 +456,12 @@ function collect() {
     return null;
   }
 
-  fields.platformKind = state.platform;
+  fields.platformKind = isTdbc() ? state.tdbc : state.platform;
   fields[model.platforms[state.platform].authKey] = state.auth;
-  return { name, platformKind: state.platform, authType: state.auth, fields, active: el('activate').checked };
+  return {
+    name, platformKind: state.platform, authType: state.auth, tdbcKind: isTdbc() ? state.tdbc : undefined,
+    fields, active: el('activate').checked,
+  };
 }
 
 el('save').addEventListener('click', () => {
@@ -447,6 +501,7 @@ window.addEventListener('message', (event) => {
   }
 });
 
+renderTdbc();
 renderAuth();
 renderFields();
 </script>

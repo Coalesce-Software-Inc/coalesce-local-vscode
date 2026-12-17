@@ -194,7 +194,7 @@ function openProfileForm(context, node, deps) {
       : {};
 
     // A blank secret input means "keep what is on disk", not "clear it".
-    for (const field of fieldsFor(payload.platformKind, payload.authType).concat(CLOUD_FIELDS)) {
+    for (const field of fieldsFor(payload.platformKind, payload.authType, payload.tdbcKind).concat(CLOUD_FIELDS)) {
       if (field.secret && !(field.key in payload.fields) && existing[field.key]) {
         payload.fields[field.key] = existing[field.key];
       }

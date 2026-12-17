@@ -47,6 +47,54 @@ const DATABRICKS_COMMON = [
   { key: 'databricksPath', label: 'SQL warehouse path', required: true, placeholder: '/sql/1.0/warehouses/xxxxxxxx' },
 ];
 
+const TDBC_ENDPOINT = [
+  { key: 'platformHost', label: 'Host', required: true },
+  { key: 'platformPort', label: 'Port' },
+  { key: 'platformCatalog', label: 'Catalog / database' },
+  { key: 'platformSchema', label: 'Schema' },
+];
+
+/**
+ * The TDBC drivers `coa` registers (CLI 7.56), each with the auth methods its
+ * driver accepts and per-field hints that override TDBC_ENDPOINT's bare labels.
+ */
+const TDBC_KINDS = {
+  'tdbc-clickhouse': {
+    label: 'ClickHouse',
+    auths: ['user-password'],
+    help:
+      'Connects over the ClickHouse HTTP interface. For ClickHouse Cloud, copy the HTTPS endpoint from the '
+      + 'service\'s Connect dialog; the default user is "default". The workspace\'s data.yml must say '
+      + 'platformKind: tdbc-clickhouse.',
+    hints: {
+      platformHost: {
+        placeholder: 'https://abc123.eu-west-1.aws.clickhouse.cloud',
+        help: 'A URL (http:// or https://) or a bare host name. A bare host connects over HTTPS.',
+      },
+      platformPort: {
+        placeholder: '8443',
+        help: 'HTTP interface port. Empty means 8443 for HTTPS and 8123 for http://. Overrides a port in the host URL.',
+      },
+      platformCatalog: { label: 'Database', placeholder: 'default', help: 'ClickHouse has no separate schema level.' },
+      platformSchema: { hidden: true },
+      platformUsername: { placeholder: 'default' },
+    },
+  },
+  'tdbc-fabric': {
+    label: 'Microsoft Fabric',
+    auths: ['service-principal'],
+    help: 'Signs in as an Entra ID service principal. The workspace\'s data.yml must say platformKind: tdbc-fabric.',
+    hints: {
+      platformHost: { placeholder: 'xxxx.datawarehouse.fabric.microsoft.com', help: 'SQL connection string of the warehouse.' },
+      platformCatalog: { label: 'Warehouse', required: true },
+      platformSchema: { placeholder: 'dbo' },
+    },
+  },
+};
+
+const TDBC_PREFIX = 'tdbc-';
+const isTdbcKind = (value) => typeof value === 'string' && /^tdbc-[a-z][a-z0-9]*$/.test(value);
+
 /** platformKind -> auth types -> fields. Order here is the order in the form. */
 const PLATFORMS = {
   Snowflake: {
@@ -116,6 +164,35 @@ const PLATFORMS = {
       },
     },
   },
+  /**
+   * TDBC: `coa`'s generic warehouse driver layer. One set of `platform*` keys
+   * serves every driver; `platformKind` itself names the driver (tdbc-clickhouse,
+   * tdbc-fabric), so this entry is the only one whose stored platformKind is
+   * not its own key — see TDBC_KINDS.
+   */
+  TDBC: {
+    label: 'TDBC (ClickHouse, Fabric, …)',
+    authKey: 'platformAuthType',
+    auths: {
+      'user-password': {
+        label: 'Username / password',
+        fields: [
+          ...TDBC_ENDPOINT,
+          { key: 'platformUsername', label: 'Username', required: true, placeholder: 'default' },
+          { key: 'platformPassword', label: 'Password', secret: true, required: true },
+        ],
+      },
+      'service-principal': {
+        label: 'Service principal',
+        fields: [
+          ...TDBC_ENDPOINT,
+          { key: 'platformClientID', label: 'Client ID', required: true },
+          { key: 'platformClientSecret', label: 'Client secret', secret: true, required: true },
+          { key: 'platformTenantID', label: 'Tenant ID', placeholder: 'optional' },
+        ],
+      },
+    },
+  },
   BigQuery: {
     label: 'BigQuery',
     authKey: 'bigQueryAuthType',
@@ -130,6 +207,22 @@ const PLATFORMS = {
             required: true,
             placeholder: '/path/to/key.json',
             help: 'Path to the service account JSON key file.',
+          },
+        ],
+      },
+      ApplicationDefault: {
+        label: 'Application default credentials',
+        // No stored credential: Google's ADC chain finds one at run time.
+        note:
+          'Uses Google application default credentials: GOOGLE_APPLICATION_CREDENTIALS, then the file '
+          + '`gcloud auth application-default login` writes, then the metadata server. Local commands only — '
+          + 'cloud plan / deploy need a service account. Run `coa doctor` to see which credential it found.',
+        fields: [
+          {
+            key: 'bigQueryCredentialsFile',
+            label: 'Credentials file',
+            placeholder: 'optional',
+            help: 'A Google credentials JSON file to use instead of discovering one. Empty means the ADC chain above.',
           },
         ],
       },
@@ -163,11 +256,35 @@ function authTypesFor(platformKind) {
   return Object.keys(PLATFORMS[platformKind]?.auths || {});
 }
 
-function fieldsFor(platformKind, authType) {
+/**
+ * The fields for one platform + auth type. For TDBC, pass the driver kind
+ * (tdbc-clickhouse) to get its labels, placeholders and hidden fields.
+ */
+function fieldsFor(platformKind, authType, tdbcKind) {
   const platform = PLATFORMS[platformKind];
   if (!platform) return [];
   const auth = platform.auths[authType] || platform.auths[authTypesFor(platformKind)[0]];
-  return auth ? auth.fields : [];
+  if (!auth) return [];
+  const hints = (platformKind === 'TDBC' && TDBC_KINDS[tdbcKind]?.hints) || {};
+  return auth.fields.map((f) => (hints[f.key] ? { ...f, ...hints[f.key] } : f)).filter((f) => !f.hidden);
+}
+
+/** The auth types a TDBC driver accepts; every TDBC auth for a kind we do not know. */
+function tdbcAuthsFor(tdbcKind) {
+  return TDBC_KINDS[tdbcKind]?.auths || authTypesFor('TDBC');
+}
+
+/** The tdbc-* kind a profile names, or ClickHouse for a new / non-TDBC one. */
+function tdbcKindOf(entries = {}) {
+  return isTdbcKind(entries.platformKind) ? entries.platformKind : 'tdbc-clickhouse';
+}
+
+/** Display name for a profile's platform: "ClickHouse (TDBC)" rather than "TDBC". */
+function platformLabelOf(entries = {}) {
+  const kind = platformKindOf(entries);
+  if (kind !== 'TDBC') return kind;
+  const tdbc = tdbcKindOf(entries);
+  return `${TDBC_KINDS[tdbc]?.label || tdbc.slice(TDBC_PREFIX.length)} (TDBC)`;
 }
 
 /**
@@ -176,7 +293,9 @@ function fieldsFor(platformKind, authType) {
  */
 function platformKindOf(entries = {}) {
   if (entries.platformKind && PLATFORMS[entries.platformKind]) return entries.platformKind;
+  if (isTdbcKind(entries.platformKind)) return 'TDBC';
   for (const name of PLATFORM_NAMES) {
+    if (name === 'TDBC') continue; // its keys share the `platform` prefix with platformKind itself
     const prefix = name.charAt(0).toLowerCase() + name.slice(1); // snowflake / databricks / bigQuery
     if (Object.keys(entries).some((k) => k.startsWith(prefix))) return name;
   }
@@ -191,8 +310,9 @@ function usesSignIn(platformKind, authType) {
 function authTypeOf(entries = {}, platformKind = platformKindOf(entries)) {
   const platform = PLATFORMS[platformKind];
   if (!platform) return undefined;
+  const allowed = platformKind === 'TDBC' ? tdbcAuthsFor(tdbcKindOf(entries)) : authTypesFor(platformKind);
   const value = entries[platform.authKey];
-  return value && platform.auths[value] ? value : authTypesFor(platformKind)[0];
+  return value && allowed.includes(value) ? value : allowed[0];
 }
 
 module.exports = {
@@ -202,6 +322,11 @@ module.exports = {
   ALL_PLATFORM_KEYS,
   SECRET_KEYS,
   OAUTH_REDIRECT_EXAMPLE,
+  TDBC_KINDS,
+  isTdbcKind,
+  tdbcAuthsFor,
+  tdbcKindOf,
+  platformLabelOf,
   authTypesFor,
   fieldsFor,
   usesSignIn,

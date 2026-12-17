@@ -9,7 +9,9 @@ const os = require('os');
 const path = require('path');
 
 const cfg = require('../coaconfig');
-const { platformKindOf, authTypeOf, fieldsFor, usesSignIn, OAUTH_REDIRECT_EXAMPLE } = require('../platforms');
+const {
+  platformKindOf, authTypeOf, fieldsFor, usesSignIn, OAUTH_REDIRECT_EXAMPLE, platformLabelOf, tdbcKindOf, SECRET_KEYS,
+} = require('../platforms');
 
 const SAMPLE = `# my coa config
 [default]
@@ -306,6 +308,63 @@ test('reading a missing file yields an empty, writable model', () => {
   cfg.write(file, sections);
   assert.strictEqual(cfg.listProfiles(cfg.read(file).sections)[0].platformKind, 'BigQuery');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a tdbc-* platformKind is a TDBC profile, labelled by its driver', () => {
+  const ch = { platformKind: 'tdbc-clickhouse', platformAuthType: 'user-password', platformHost: 'http://localhost:8123' };
+  assert.strictEqual(platformKindOf(ch), 'TDBC');
+  assert.strictEqual(tdbcKindOf(ch), 'tdbc-clickhouse');
+  assert.strictEqual(platformLabelOf(ch), 'ClickHouse (TDBC)');
+  assert.strictEqual(platformLabelOf({ platformKind: 'tdbc-newthing' }), 'newthing (TDBC)');
+  assert.strictEqual(platformLabelOf({ platformKind: 'Databricks' }), 'Databricks');
+  // platformKind shares the `platform` prefix; it must not make a Snowflake profile look TDBC.
+  assert.strictEqual(platformKindOf({ snowflakeAccount: 'a' }), 'Snowflake');
+});
+
+test('TDBC auth follows what the driver accepts', () => {
+  assert.strictEqual(authTypeOf({ platformKind: 'tdbc-clickhouse' }, 'TDBC'), 'user-password');
+  assert.strictEqual(authTypeOf({ platformKind: 'tdbc-fabric' }, 'TDBC'), 'service-principal');
+  assert.strictEqual(
+    authTypeOf({ platformKind: 'tdbc-clickhouse', platformAuthType: 'service-principal' }, 'TDBC'),
+    'user-password',
+    'ClickHouse has no service-principal auth',
+  );
+});
+
+test('ClickHouse fields: host required, database instead of catalog, no schema', () => {
+  const fields = fieldsFor('TDBC', 'user-password', 'tdbc-clickhouse');
+  const keys = fields.map((f) => f.key);
+  assert.deepStrictEqual(keys, ['platformHost', 'platformPort', 'platformCatalog', 'platformUsername', 'platformPassword']);
+  assert.strictEqual(fields.find((f) => f.key === 'platformCatalog').label, 'Database');
+  assert.ok(fields.find((f) => f.key === 'platformHost').required);
+  assert.ok(SECRET_KEYS.has('platformPassword') && SECRET_KEYS.has('platformClientSecret'));
+  // Without a kind the shared fields come back unmodified.
+  assert.ok(fieldsFor('TDBC', 'user-password').some((f) => f.key === 'platformSchema'));
+});
+
+test('switching Snowflake -> ClickHouse drops snowflake* keys and keeps cloud ones', () => {
+  const existing = { snowflakeAccount: 'a', snowflakePassword: 'pw', snowflakeAuthType: 'Basic', token: 't' };
+  const result = cfg.applyFields(existing, {
+    platformKind: 'tdbc-clickhouse', platformAuthType: 'user-password',
+    platformHost: 'https://ch.example.com', platformUsername: 'default', platformPassword: 'p',
+  });
+  assert.deepStrictEqual(Object.keys(result).sort(), [
+    'platformAuthType', 'platformHost', 'platformKind', 'platformPassword', 'platformUsername', 'token',
+  ]);
+});
+
+test('BigQuery application default credentials: optional file, nothing secret', () => {
+  assert.strictEqual(authTypeOf({ platformKind: 'BigQuery', bigQueryAuthType: 'ApplicationDefault' }, 'BigQuery'), 'ApplicationDefault');
+  const fields = fieldsFor('BigQuery', 'ApplicationDefault');
+  assert.deepStrictEqual(fields.map((f) => f.key), ['bigQueryCredentialsFile']);
+  assert.ok(!fields[0].required && !fields[0].secret);
+  assert.strictEqual(platformKindOf({ bigQueryCredentialsFile: '/c.json' }), 'BigQuery');
+  // Switching from a service account drops the key path.
+  const result = cfg.applyFields(
+    { platformKind: 'BigQuery', bigQueryAuthType: 'ServiceAccount', bigQueryServiceAccountKey: '/k.json' },
+    { platformKind: 'BigQuery', bigQueryAuthType: 'ApplicationDefault' },
+  );
+  assert.deepStrictEqual(result, { platformKind: 'BigQuery', bigQueryAuthType: 'ApplicationDefault' });
 });
 
 let failed = 0;

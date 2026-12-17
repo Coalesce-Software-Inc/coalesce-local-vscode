@@ -1,5 +1,5 @@
 const vscode = require('vscode');
-const { CLOUD_FIELDS } = require('./platforms');
+const { CLOUD_FIELDS, platformLabelOf } = require('./platforms');
 const coaconfig = require('./coaconfig');
 const workspaceyml = require('./workspaceyml');
 
@@ -187,7 +187,8 @@ class CoalesceTreeProvider {
 
     const nodes = profiles.map((entry) => {
       const node = item(entry.name);
-      node.description = entry.active ? `${entry.platformKind} · active` : entry.platformKind;
+      const platform = platformLabelOf(entry.entries);
+      node.description = entry.active ? `${platform} · active` : platform;
       node.iconPath = new vscode.ThemeIcon(entry.active ? 'pass-filled' : 'circle-large-outline');
       node.contextValue = entry.active ? 'profile.active' : 'profile';
       node.profileName = entry.name;
