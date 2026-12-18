@@ -2,7 +2,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const { describeCoa, findFreePort, startServe, killTree } = require('./serve');
-const { MESSAGE_TYPE, startThemeProxy } = require('./themeProxy');
+const { MESSAGE_TYPE, LINK_MESSAGE_TYPE, startThemeProxy } = require('./themeProxy');
 const { samePath } = require('./fsutil');
 const { CoalesceTreeProvider } = require('./profilesTree');
 const coaconfig = require('./coaconfig');
@@ -100,14 +100,33 @@ function panelHtml(src) {
   <body>
     <iframe src="${escaped}" allow="clipboard-read; clipboard-write; downloads"></iframe>
     <script>
-      // The framed UI is on another origin; the script the proxy adds to it listens for this.
+      // The framed UI is on another origin; the scripts the proxy adds to it talk to this page.
+      const vscode = acquireVsCodeApi();
       const frame = document.querySelector('iframe');
       window.addEventListener('message', (event) => {
-        if (event.data && event.data.type === ${JSON.stringify(MESSAGE_TYPE)}) frame.contentWindow.postMessage(event.data, '*');
+        const data = event.data;
+        if (!data) return;
+        if (data.type === ${JSON.stringify(MESSAGE_TYPE)}) frame.contentWindow.postMessage(data, '*');
+        // A link the UI would open in a new window, which a webview may not do.
+        else if (data.type === ${JSON.stringify(LINK_MESSAGE_TYPE)} && event.source === frame.contentWindow) {
+          vscode.postMessage({ type: data.type, url: String(data.url) });
+        }
       });
     </script>
   </body>
 </html>`;
+}
+
+/** Open a link from the UI in the default browser; only web and mail links. */
+function openLink(url) {
+  let uri;
+  try {
+    uri = vscode.Uri.parse(String(url), true);
+  } catch {
+    return;
+  }
+  if (!['http', 'https', 'mailto'].includes(uri.scheme)) return;
+  vscode.env.openExternal(uri);
 }
 
 async function createPanel(context, rawUrl, port) {
@@ -130,6 +149,9 @@ async function createPanel(context, rawUrl, port) {
     light: vscode.Uri.joinPath(context.extensionUri, 'media', 'logo-light-theme.svg'),
     dark: vscode.Uri.joinPath(context.extensionUri, 'media', 'logo-dark-theme.svg'),
   };
+  panel.webview.onDidReceiveMessage((message) => {
+    if (message?.type === LINK_MESSAGE_TYPE) openLink(message.url);
+  });
   panel.webview.html = panelHtml(external.toString(true));
   return panel;
 }
@@ -215,7 +237,7 @@ async function open(context) {
         if (port !== preferred) progress.report({ message: `port ${preferred} is taken, using ${port}` });
 
         log.appendLine('');
-        // The proxy adds the colour-scheme and editing-shortcut scripts to the
+        // The proxy adds the colour-scheme, editing-shortcut and link scripts to the
         // page. It takes the port the user expects and `coa serve` moves to the
         // next free one behind it. `getTheme` is read per page load: themed is
         // fixed for the session, so a mid-session switch waits for a restart.

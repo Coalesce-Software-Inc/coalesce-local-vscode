@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Links to other sites in the local UI tab open in your default browser. The
+  Packages page's **Browse** button (the Coalesce Marketplace), docs links and
+  other new-window links used to do nothing, because a webview may not open
+  windows.
+
 ## 0.5.0
 
 - TDBC connection profiles. The profile form has a new **TDBC** platform for

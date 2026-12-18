@@ -26,6 +26,8 @@ const net = require('net');
 
 /** The `type` of the message the webview forwards to the framed UI. */
 const MESSAGE_TYPE = 'coalesce-local-ui.theme';
+/** The `type` of the message the framed UI posts to have a link opened in the browser. */
+const LINK_MESSAGE_TYPE = 'coalesce-local-ui.openExternal';
 const THEMES = ['light', 'dark', 'system'];
 
 /**
@@ -176,6 +178,71 @@ function hostEditKeys(platform) {
   });
 }
 
+/**
+ * Runs in the page. Sends links to other sites to the extension, which opens
+ * them in the default browser. Serialised with `toString()`, so it must not
+ * refer to anything outside itself.
+ *
+ * The UI opens the Marketplace, the docs and the rest in a new window, with a
+ * `target` link or `window.open`. A webview may not open windows, and VS Code
+ * only hands link clicks to the browser when the link is in the webview's own
+ * document, not in a frame inside it, so here those clicks do nothing. This
+ * catches them and posts the URL to the wrapper page, which passes it on.
+ *
+ * It only acts when the page is framed; in a normal browser tab the UI opens
+ * its windows itself. Links within the UI are left alone.
+ *
+ * @param {string} messageType the `type` of the message to post to the wrapper page
+ */
+function hostLinks(messageType) {
+  if (window.parent === window) return;
+
+  // The absolute URL to open outside, or null to leave the link alone.
+  function external(url) {
+    var parsed;
+    try {
+      parsed = new URL(String(url), location.href);
+    } catch (e) {
+      return null;
+    }
+    if (parsed.protocol === 'mailto:') return parsed.href;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin === location.origin ? null : parsed.href;
+  }
+
+  function send(url) {
+    window.parent.postMessage({ type: messageType, url: url }, '*');
+  }
+
+  function onClick(e) {
+    if (e.defaultPrevented || (e.button !== 0 && e.button !== 1)) return;
+    var link = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    var url = link && !link.hasAttribute('download') ? external(link.href) : null;
+    if (!url) return;
+    e.preventDefault();
+    send(url);
+  }
+  // Bubble phase on window: the UI's own handlers, at its React root, run first.
+  addEventListener('click', onClick);
+  addEventListener('auxclick', onClick);
+
+  var realOpen = window.open;
+  window.open = function (url) {
+    var target = url === undefined ? null : external(url);
+    if (!target) return realOpen.apply(window, arguments);
+    send(target);
+    return null;
+  };
+}
+
+/** The external-link script added to each HTML page. */
+function linksScript() {
+  return `<script>(${hostLinks.toString()})(${JSON.stringify(LINK_MESSAGE_TYPE)})</script>`.replace(
+    /<\/(?!script>$)/gi,
+    '<\\/',
+  );
+}
+
 /** The editing-shortcut script added to each HTML page. */
 function editKeysScript(platform = process.platform) {
   return `<script>(${hostEditKeys.toString()})(${JSON.stringify(platform)})</script>`.replace(
@@ -193,10 +260,10 @@ function themeScript(theme, platform = process.platform) {
 
 /**
  * Add the scripts right after `<head>`, ahead of the UI's own inline script.
- * @param {'light'|'dark'|'system'|null} theme null leaves the scheme to the UI and adds only the shortcut script
+ * @param {'light'|'dark'|'system'|null} theme null leaves the scheme to the UI and adds only the shortcut and link scripts
  */
 function injectThemeScript(html, theme, platform = process.platform) {
-  const script = (theme ? themeScript(theme, platform) : '') + editKeysScript(platform);
+  const script = (theme ? themeScript(theme, platform) : '') + editKeysScript(platform) + linksScript();
   const head = /<head(\s[^>]*)?>/i.exec(html);
   if (!head) return script + html;
   const at = head.index + head[0].length;
@@ -207,7 +274,7 @@ const isHtml = (headers) => /^text\/html\b/i.test(headers['content-type'] || '')
 
 /**
  * Proxy `127.0.0.1:<port>` to `coa serve` on `127.0.0.1:<target>`, adding the
- * theme and shortcut scripts to page loads. WebSocket upgrades are piped
+ * theme, shortcut and link scripts to page loads. WebSocket upgrades are piped
  * through as is.
  *
  * @param {{ port: number, target: number, getTheme: () => 'light' | 'dark' | 'system' | null }} options
@@ -296,11 +363,14 @@ function startThemeProxy({ port, target, getTheme }) {
 
 module.exports = {
   MESSAGE_TYPE,
+  LINK_MESSAGE_TYPE,
   THEMES,
   hostTheme,
   hostEditKeys,
+  hostLinks,
   themeScript,
   editKeysScript,
+  linksScript,
   injectThemeScript,
   startThemeProxy,
 };

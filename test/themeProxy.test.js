@@ -11,7 +11,7 @@ const assert = require('assert');
 const http = require('http');
 const net = require('net');
 const {
-  MESSAGE_TYPE, hostTheme, hostEditKeys, themeScript, editKeysScript, injectThemeScript, startThemeProxy,
+  MESSAGE_TYPE, LINK_MESSAGE_TYPE, hostTheme, hostEditKeys, hostLinks, themeScript, editKeysScript, linksScript, injectThemeScript, startThemeProxy,
 } = require('../themeProxy');
 
 const INDEX =
@@ -108,7 +108,8 @@ assert.ok(!injectThemeScript('<header>', 'dark').startsWith('<header><script>'),
 
 assert.ok(injected.includes(editKeysScript()), 'the shortcut script is always added');
 const unthemed = injectThemeScript(INDEX, null);
-assert.ok(!unthemed.includes('coalesceDesktop') && unthemed.includes(editKeysScript()), 'null theme: shortcuts only');
+assert.ok(!unthemed.includes('coalesceDesktop') && unthemed.includes(editKeysScript()), 'null theme: no theme script');
+assert.ok(injected.includes(linksScript()) && unthemed.includes(linksScript()), 'the link script is always added');
 
 // ------------------------------------------------------- editing shortcuts
 
@@ -158,6 +159,69 @@ function editKeys({ platform = 'darwin', ancestors = ['vscode-webview://abc'], p
 assert.strictEqual(editKeys({ ancestors: ['https://example.com'] }).listening, false, 'not framed by VS Code: hands off');
 assert.strictEqual(editKeys({ ancestors: [] }).listening, false, 'a top-level browser tab: hands off');
 assert.strictEqual(editKeys({ platform: 'win32' }).listening, false, 'Windows edits in the renderer already');
+
+// ------------------------------------------------------------ external links
+
+/** Run hostLinks in a fake framed page on http://localhost:8082. */
+function links({ framed = true } = {}) {
+  const posted = [];
+  const opened = [];
+  const handlers = {};
+  const win = {
+    open: (...args) => (opened.push(args), 'window'),
+    addEventListener: (type, fn) => (handlers[type] = fn),
+  };
+  win.parent = framed ? { postMessage: (data, origin) => posted.push({ data, origin }) } : win;
+  const location = { href: 'http://localhost:8082/build/packages', origin: 'http://localhost:8082' };
+  new Function('window', 'location', 'addEventListener', `(${hostLinks})(${JSON.stringify(LINK_MESSAGE_TYPE)})`)(
+    win, location, win.addEventListener,
+  );
+  const click = (href, { type = 'click', button = 0, defaultPrevented = false, download = false } = {}) => {
+    const anchor = {
+      href: new URL(href, location.href).href,
+      hasAttribute: (name) => name === 'download' && download,
+    };
+    const e = { button, defaultPrevented, target: { closest: (sel) => (sel === 'a[href]' ? anchor : null) } };
+    e.preventDefault = () => (e.prevented = true);
+    handlers[type](e);
+    return e;
+  };
+  const urls = () => posted.map((p) => p.data.url);
+  return { win, posted, opened, click, urls, handlers };
+}
+
+{
+  const page = links();
+  assert.ok(page.click('https://marketplace.coalesce.io/').prevented, 'an external link is taken over');
+  assert.deepStrictEqual(page.posted[0], {
+    data: { type: LINK_MESSAGE_TYPE, url: 'https://marketplace.coalesce.io/' },
+    origin: '*',
+  });
+  assert.ok(page.click('https://docs.coalesce.io/x', { type: 'auxclick', button: 1 }).prevented, 'middle click too');
+  assert.ok(page.click('mailto:support@example.com').prevented, 'mail links');
+  assert.ok(!page.click('/build/settings').prevented, 'links within the UI are left alone');
+  assert.ok(!page.click('http://localhost:8082/other').prevented, 'absolute links to the UI too');
+  assert.ok(!page.click('javascript:void(0)').prevented, 'other schemes too');
+  assert.ok(!page.click('https://x.example', { defaultPrevented: true }).prevented, 'links the UI handled');
+  assert.ok(!page.click('https://x.example', { button: 2 }).prevented, 'right click');
+  assert.ok(!page.click('https://x.example/f.csv', { download: true }).prevented, 'downloads');
+  assert.deepStrictEqual(page.urls(), [
+    'https://marketplace.coalesce.io/',
+    'https://docs.coalesce.io/x',
+    'mailto:support@example.com',
+  ]);
+
+  assert.strictEqual(page.win.open('https://auth0.example/ticket', '_blank', 'noopener'), null);
+  assert.strictEqual(page.urls().at(-1), 'https://auth0.example/ticket', 'window.open of another site is sent too');
+  assert.strictEqual(page.win.open('/build'), 'window', 'window.open within the UI goes through');
+  assert.strictEqual(page.win.open(), 'window', 'so does window.open()');
+  assert.deepStrictEqual(page.opened, [['/build'], []]);
+}
+{
+  const page = links({ framed: false });
+  assert.strictEqual(Object.keys(page.handlers).length, 0, 'a top-level browser tab: hands off');
+  assert.strictEqual(page.win.open('https://x.example'), 'window');
+}
 
 // --------------------------------------------------------------- the proxy
 
